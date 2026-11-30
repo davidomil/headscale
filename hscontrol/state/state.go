@@ -158,6 +158,8 @@ type State struct {
 	// cfg holds the current Headscale configuration
 	cfg *types.Config
 
+	protectedNodes *protectedNodes
+
 	// nodeStore provides an in-memory cache for nodes.
 	nodeStore *NodeStore
 
@@ -292,6 +294,11 @@ func NewState(cfg *types.Config) (*State, error) {
 		return nil, fmt.Errorf("loading nodes: %w", err)
 	}
 
+	protected, err := loadProtectedNodes(cfg, nodes)
+	if err != nil {
+		return nil, fmt.Errorf("loading protected LAN devices: %w", err)
+	}
+
 	// On startup, all nodes should be marked as offline until they reconnect
 	// This ensures we don't have stale online status from previous runs
 	for _, node := range nodes {
@@ -348,6 +355,10 @@ func NewState(cfg *types.Config) (*State, error) {
 		return nil, fmt.Errorf("loading policy: %w", err)
 	}
 
+	if err := protected.validatePolicy(cfg, pol); err != nil {
+		return nil, err
+	}
+
 	polMan, err := policy.NewPolicyManager(pol, users, nodes.ViewSlice())
 	if err != nil {
 		return nil, fmt.Errorf("initializing policy manager: %w", err)
@@ -379,6 +390,8 @@ func NewState(cfg *types.Config) (*State, error) {
 
 	s := &State{
 		cfg: cfg,
+
+		protectedNodes: protected,
 
 		db:                  db,
 		ipAlloc:             ipAlloc,
@@ -449,6 +462,10 @@ func (s *State) ReloadPolicy() ([]change.Change, error) {
 	pol, err := hsdb.PolicyBytes(s.db.DB, s.cfg)
 	if err != nil {
 		return nil, fmt.Errorf("loading policy: %w", err)
+	}
+
+	if err := s.protectedNodes.validatePolicy(s.cfg, pol); err != nil {
+		return nil, err
 	}
 
 	policyChanged, err := s.polMan.SetPolicy(pol)
@@ -664,6 +681,11 @@ func (s *State) persistNode(node types.NodeView) (types.NodeView, error) {
 		return types.NodeView{}, fmt.Errorf("%w: %d", ErrNodeNotInNodeStore, node.ID())
 	}
 
+	if err := s.protectedNodes.validateNode(fresh); err != nil {
+		s.persistMu.Unlock()
+		return types.NodeView{}, err
+	}
+
 	nodePtr := fresh.AsStruct()
 
 	// Explicitly select all node columns so GORM includes nil/zero-value
@@ -703,6 +725,10 @@ func (s *State) persistNodeAndRefreshPolicy(node types.NodeView) (types.NodeView
 }
 
 func (s *State) SaveNode(node types.NodeView) (types.NodeView, change.Change, error) {
+	if err := s.protectedNodes.validateNode(node); err != nil {
+		return types.NodeView{}, change.Change{}, err
+	}
+
 	// Update [NodeStore] first
 	nodePtr := node.AsStruct()
 
@@ -721,6 +747,15 @@ func (s *State) SaveNode(node types.NodeView) (types.NodeView, change.Change, er
 // only the call that removed the row frees the addresses.
 func (s *State) DeleteNode(node types.NodeView) ([]change.Change, error) {
 	s.persistMu.Lock()
+
+	if err := s.protectedNodes.validateNode(node); err != nil {
+		s.persistMu.Unlock()
+		return nil, err
+	}
+	if err := s.protectedNodes.denyDelete(node.ID()); err != nil {
+		s.persistMu.Unlock()
+		return nil, err
+	}
 
 	err := s.db.DeleteNode(node.AsStruct())
 	if err != nil {
@@ -1077,6 +1112,10 @@ func (s *State) SetNodeExpiry(nodeID types.NodeID, expiry *time.Time) (types.Nod
 // Once a node is tagged, it cannot be un-tagged (only tags can be changed).
 // Setting tags clears UserID since tagged nodes are owned by their tags.
 func (s *State) SetNodeTags(nodeID types.NodeID, tags []string) (types.NodeView, change.Change, error) {
+	if err := s.protectedNodes.denyTags(nodeID); err != nil {
+		return types.NodeView{}, change.Change{}, err
+	}
+
 	if len(tags) == 0 {
 		return types.NodeView{}, change.Change{}, types.ErrCannotRemoveAllTags
 	}
@@ -1141,6 +1180,10 @@ func (s *State) SetNodeTags(nodeID types.NodeID, tags []string) (types.NodeView,
 
 // SetApprovedRoutes sets the network routes that a node is approved to advertise.
 func (s *State) SetApprovedRoutes(nodeID types.NodeID, routes []netip.Prefix) (types.NodeView, change.Change, error) {
+	if err := s.protectedNodes.validateRoutes(nodeID, routes); err != nil {
+		return types.NodeView{}, change.Change{}, err
+	}
+
 	// TODO(kradalby): In principle we should call the AutoApprove logic here
 	// because even if the CLI removes an auto-approved route, it will be added
 	// back automatically.
@@ -1206,6 +1249,10 @@ func (s *State) RenameNode(nodeID types.NodeID, newName string) (types.NodeView,
 
 // BackfillNodeIPs assigns IP addresses to nodes that don't have them.
 func (s *State) BackfillNodeIPs() ([]string, error) {
+	if err := s.protectedNodes.denyBackfill(); err != nil {
+		return nil, err
+	}
+
 	changes, err := s.db.BackfillNodeIPs(s.ipAlloc)
 	if err != nil {
 		return nil, err
@@ -1344,6 +1391,10 @@ func (s *State) NodeCanHaveTag(node types.NodeView, tag string) bool {
 
 // SetPolicy updates the policy configuration.
 func (s *State) SetPolicy(pol []byte) (bool, error) {
+	if err := s.protectedNodes.validatePolicy(s.cfg, pol); err != nil {
+		return false, err
+	}
+
 	changed, err := s.polMan.SetPolicy(pol)
 	if err != nil {
 		return changed, err
@@ -1401,6 +1452,10 @@ func (s *State) GetPolicy() (*types.Policy, error) {
 
 // SetPolicyInDB stores policy data in the database.
 func (s *State) SetPolicyInDB(data string) (*types.Policy, error) {
+	if err := s.protectedNodes.validatePolicy(s.cfg, []byte(data)); err != nil {
+		return nil, err
+	}
+
 	return s.db.SetPolicy(data)
 }
 
@@ -1896,6 +1951,14 @@ func (s *State) applyAuthNodeUpdate(params authNodeUpdateParams) (types.NodeView
 		requestTags = regData.Hostinfo.RequestTags
 	}
 
+	var protectedOwner types.UserID
+	if params.User != nil {
+		protectedOwner = types.UserID(params.User.ID)
+	}
+	if err := s.protectedNodes.validateBrowserReauth(params.ExistingNode, protectedOwner, requestTags); err != nil {
+		return types.NodeView{}, false, err
+	}
+
 	oldTags := params.ExistingNode.Tags().AsSlice()
 
 	// Validate tags BEFORE calling [NodeStore.UpdateNode] to ensure we don't modify
@@ -2185,6 +2248,10 @@ func (s *State) createAndSaveNewNode(params newNodeParams) (types.NodeView, erro
 
 	nodeToRegister.IPv4 = ipv4
 	nodeToRegister.IPv6 = ipv6
+
+	if err := s.protectedNodes.validateNode(nodeToRegister.View()); err != nil {
+		return types.NodeView{}, err
+	}
 
 	// Seed GivenName from the sanitised raw hostname. [NodeStore.PutNode]
 	// bumps on collision and falls back to "node" if the sanitised
@@ -2683,6 +2750,11 @@ func (s *State) HandleNodeFromPreAuthKey(
 	// - Original PAK may be deleted
 	// - MachineKey + ownership is sufficient to prove this is the same node
 	isExistingNodeReregistering := existsSameUser && existingNodeSameUser.Valid()
+	if isExistingNodeReregistering {
+		if err := s.protectedNodes.validatePreauth(existingNodeSameUser, pak); err != nil {
+			return types.NodeView{}, change.Change{}, err
+		}
+	}
 
 	// Check if this is a NodeKey rotation (different NodeKey)
 	isNodeKeyRotation := existsSameUser && existingNodeSameUser.Valid() &&
@@ -3197,6 +3269,10 @@ func (s *State) autoApproveNodes() ([]change.Change, error) {
 			Strs(zf.RoutesApprovedOld, util.PrefixesToString(nv.ApprovedRoutes().AsSlice())).
 			Strs(zf.RoutesApprovedNew, util.PrefixesToString(approved)).
 			Msg("Routes auto-approved by policy")
+
+		if err := s.protectedNodes.validateRoutes(nv.ID(), approved); err != nil {
+			return nil, err
+		}
 
 		approvedByID[nv.ID()] = approved
 	}
