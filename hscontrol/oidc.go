@@ -17,11 +17,13 @@ import (
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/juanfont/headscale/hscontrol/db"
+	"github.com/juanfont/headscale/hscontrol/state"
 	"github.com/juanfont/headscale/hscontrol/templates"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/util"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/oauth2"
+	"tailscale.com/util/dnsname"
 	"tailscale.com/util/rands"
 )
 
@@ -896,6 +898,11 @@ func (a *AuthProviderOIDC) RegisterConfirmGetHandler(
 		return
 	}
 
+	if !authReq.IsRegistration() || authReq.IsFinished() {
+		httpUserError(writer, errRegistrationLinkSpent)
+		return
+	}
+
 	pending := authReq.PendingConfirmation()
 	if pending == nil {
 		httpUserError(writer, NewHTTPError(http.StatusForbidden, "registration not OIDC-authorized", nil))
@@ -928,27 +935,38 @@ func (a *AuthProviderOIDC) RegisterConfirmGetHandler(
 		return
 	}
 
-	regData := authReq.RegistrationData()
+	a.renderRegistrationConfirmation(writer, authID, authReq, pending, user, http.StatusOK, "", "")
+}
 
+func (a *AuthProviderOIDC) renderRegistrationConfirmation(writer http.ResponseWriter,
+	authID types.AuthID, authReq *types.AuthRequest, pending *types.PendingRegistrationConfirmation,
+	user *types.User, status int, submittedName, nameError string,
+) {
+	regData := authReq.RegistrationData()
+	name := dnsname.SanitizeHostname(regData.Hostname)
+	if name == "localhost" {
+		name = ""
+	}
+	if status != http.StatusOK {
+		name = submittedName
+	}
+	existing, ok := a.h.state.GetNodeForRegistration(regData.MachineKey, types.UserID(user.ID))
+	if ok {
+		name = existing.GivenName()
+	}
 	info := templates.RegisterConfirmInfo{
-		FormAction:    a.registerConfirmURL(authID),
-		CSRFTokenName: registerConfirmCSRFCookie,
-		CSRFToken:     pending.CSRF,
-		User:          user.Display(),
-		Hostname:      regData.Hostname,
-		MachineKey:    regData.MachineKey.ShortString(),
+		FormAction: a.registerConfirmURL(authID), CSRFTokenName: registerConfirmCSRFCookie,
+		CSRFToken: pending.CSRF, User: user.Display(), Hostname: regData.Hostname,
+		MachineKey: regData.MachineKey.ShortString(), GivenName: name,
+		ExistingNode: ok, NameError: nameError,
 	}
 	if regData.Hostinfo != nil {
 		info.OS = regData.Hostinfo.OS
 	}
-
-	// The page carries the token that finalises the registration, so no
-	// shared cache or history restore may serve it back.
 	writer.Header().Set("Cache-Control", "no-store")
 	writer.Header().Set("Content-Type", "text/html; charset=utf-8")
-	writer.WriteHeader(http.StatusOK)
-
-	if _, err := writer.Write([]byte(templates.RegisterConfirm(info).Render())); err != nil { //nolint:noinlineerr
+	writer.WriteHeader(status)
+	if _, err := writer.Write([]byte(templates.RegisterConfirm(info).Render())); err != nil {
 		util.LogErr(err, "Failed to write HTTP response")
 	}
 }
@@ -968,7 +986,7 @@ func (a *AuthProviderOIDC) RegisterConfirmHandler(
 		return
 	}
 
-	// Cap the form body. The confirmation form is a single CSRF token,
+	// Cap the form body. The form carries a CSRF token and one DNS label,
 	// so 4 KiB is generous and prevents an unauthenticated client from
 	// submitting an arbitrarily large body to ParseForm.
 	req.Body = http.MaxBytesReader(writer, req.Body, 4*1024)
@@ -1006,6 +1024,11 @@ func (a *AuthProviderOIDC) RegisterConfirmHandler(
 		return
 	}
 
+	if !authReq.IsRegistration() || authReq.IsFinished() {
+		httpUserError(writer, errRegistrationLinkSpent)
+		return
+	}
+
 	pending := authReq.PendingConfirmation()
 	if pending == nil {
 		httpUserError(writer, NewHTTPError(http.StatusForbidden, "registration not OIDC-authorized", nil))
@@ -1026,8 +1049,34 @@ func (a *AuthProviderOIDC) RegisterConfirmHandler(
 		return
 	}
 
-	newNode, err := a.handleRegistration(user, authID, pending.NodeExpiry)
+	names := req.PostForm["given_name"]
+	if len(names) != 1 {
+		a.renderRegistrationConfirmation(writer, authID, authReq, pending, user, http.StatusBadRequest, "",
+			"Choose a name for this device. Submit exactly one network name.")
+		return
+	}
+	newNode, err := a.handleRegistration(user, authID, authReq, *pending, names[0])
 	if err != nil {
+		status, message := 0, ""
+		switch {
+		case errors.Is(err, state.ErrGivenNameInvalid):
+			status, message = http.StatusBadRequest, "Choose a name for this device. Use a valid single DNS label that fits the tailnet domain."
+		case errors.Is(err, state.ErrGivenNameTaken):
+			status, message = http.StatusConflict, "This network name is already in use. Choose another name for this device."
+		case errors.Is(err, state.ErrRegistrationNameChanged):
+			status, message = http.StatusBadRequest, "This device must keep its existing network name. An administrator can rename it separately."
+		case errors.Is(err, state.ErrNodeCreateUncertain):
+			httpUserError(writer, newHTTPUserError(http.StatusServiceUnavailable,
+				"registration temporarily unavailable", "This server cannot safely create devices after a database error. Contact an administrator.", err))
+			return
+		case errors.Is(err, state.ErrRegistrationConfirmation):
+			httpUserError(writer, NewHTTPError(http.StatusForbidden, "registration confirmation mismatch", err))
+			return
+		}
+		if status != 0 {
+			a.renderRegistrationConfirmation(writer, authID, authReq, pending, user, status, names[0], message)
+			return
+		}
 		if errors.Is(err, db.ErrNodeNotFoundRegistrationCache) {
 			httpUserError(writer, newHTTPUserError(
 				http.StatusGone,
@@ -1063,14 +1112,11 @@ func (a *AuthProviderOIDC) RegisterConfirmHandler(
 func (a *AuthProviderOIDC) handleRegistration(
 	user *types.User,
 	registrationID types.AuthID,
-	expiry *time.Time,
+	request *types.AuthRequest,
+	pending types.PendingRegistrationConfirmation,
+	givenName string,
 ) (bool, error) {
-	node, nodeChange, err := a.h.state.HandleNodeFromAuthPath(
-		registrationID,
-		types.UserID(user.ID),
-		expiry,
-		util.RegisterMethodOIDC,
-	)
+	node, nodeChange, err := a.h.state.ConfirmNodeRegistration(registrationID, request, pending, givenName)
 	if err != nil {
 		if errors.Is(err, types.ErrHostinfoTooLarge) {
 			return false, newHTTPUserError(http.StatusBadRequest, "node report too large",

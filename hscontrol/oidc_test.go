@@ -472,6 +472,7 @@ func TestOIDCLoginCompletesAfterReload(t *testing.T) {
 	//nolint:noctx,bodyclose // test client; closed below
 	confirmed, err := b.client.PostForm(confirmURL.String(), url.Values{
 		registerConfirmCSRFCookie: {csrf[1]},
+		"given_name":              {"reload-victim"},
 	})
 	require.NoError(t, err)
 
@@ -562,6 +563,7 @@ func TestRegisterConfirmNeedsTheCallbackCookie(t *testing.T) {
 	//nolint:noctx,bodyclose // test client; closed below
 	submitted, err := attacker.PostForm(confirmURL, url.Values{
 		registerConfirmCSRFCookie: {csrf[1]},
+		"given_name":              {"reload-victim"},
 	})
 	require.NoError(t, err)
 
@@ -650,7 +652,11 @@ func TestOIDCRegistrationRejectsOversizedMergedHostinfo(t *testing.T) {
 	})))
 
 	provider := &AuthProviderOIDC{h: app}
-	changed, err := provider.handleRegistration(user, authID, nil)
+	request, ok := app.state.GetAuthCacheEntry(authID)
+	require.True(t, ok)
+	pending := types.PendingRegistrationConfirmation{UserID: user.ID, CSRF: "test-confirmation"}
+	request.SetPendingConfirmation(&pending)
+	changed, err := provider.handleRegistration(user, authID, request, pending, before.GivenName())
 	require.ErrorIs(t, err, types.ErrHostinfoTooLarge)
 
 	var httpErr HTTPError

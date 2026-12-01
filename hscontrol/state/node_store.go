@@ -29,8 +29,9 @@ const fallbackGivenName = "node"
 // Errors returned by [NodeStore.SetGivenName]. [ErrNodeNotFound] is defined
 // in state.go and reused here.
 var (
-	ErrGivenNameTaken   = errors.New("given name already in use by another node")
-	ErrGivenNameInvalid = errors.New("given name is not a valid DNS label")
+	ErrGivenNameTaken      = errors.New("given name already in use by another node")
+	ErrGivenNameInvalid    = errors.New("given name is not a valid DNS label")
+	ErrNodeCreateUncertain = errors.New("node creation outcome is uncertain; restart required before creating devices")
 )
 
 const (
@@ -39,6 +40,7 @@ const (
 	rebuildPeerMaps = 4
 	setName         = 5
 	updateMulti     = 6
+	create          = 7
 )
 
 const prometheusNamespace = "headscale"
@@ -110,6 +112,10 @@ var (
 // is responsible for ensuring an update depending on a write
 // is not issued before the write is complete.
 type NodeStore struct {
+	// Only the writer uses createError. An unknown database outcome blocks
+	// further creates until the store is reloaded; existing nodes keep working.
+	createError error
+
 	data atomic.Pointer[Snapshot]
 
 	peersFunc  PeersFunc
@@ -193,6 +199,9 @@ type work struct {
 	// For setName operation (admin rename, reject-on-collision path).
 	name      string
 	errResult chan error
+	// save creates the node in the database while the writer reserves its name.
+	// It must not call back into NodeStore or State.
+	save func(*types.Node) error
 	// For updateMulti: per-node update functions applied as a single
 	// batch entry so callers that need an atomic election (e.g. the HA
 	// prober applying multiple probe results at once) cannot have a
@@ -254,6 +263,26 @@ func (s *NodeStore) PutNode(n types.Node) types.NodeView {
 	nodeStoreOperations.WithLabelValues("put").Inc()
 
 	return resultNode
+}
+
+// CreateNode resolves and persists a new node's name in the writer before
+// publishing it. Explicit names reject collisions; automatic names are bumped.
+// save must assign the database ID and must not reenter NodeStore or State.
+func (s *NodeStore) CreateNode(n types.Node, save func(*types.Node) error) (types.NodeView, error) {
+	select {
+	case <-s.stopped:
+		return types.NodeView{}, errors.New("node store stopped")
+	default:
+	}
+	w := work{op: create, node: n, save: save, result: make(chan struct{}),
+		nodeResult: make(chan types.NodeView, 1), errResult: make(chan error, 1)}
+	select {
+	case s.writeQueue <- w:
+	case <-s.stopped:
+		return types.NodeView{}, errors.New("node store stopped")
+	}
+	<-w.result
+	return <-w.nodeResult, <-w.errResult
 }
 
 // UpdateNodeFunc is a function type that takes a pointer to a [types.Node] and modifies it.
@@ -502,10 +531,10 @@ func (s *NodeStore) applyBatch(batch []work) {
 	// Track rebuildPeerMaps operations
 	var rebuildOps []*work
 
-	// setErrResults collects per-work errors from the setName path so
+	// workErrors collects per-work errors from create and setName so
 	// they can be delivered after the snapshot swap, together with the
 	// NodeView for that work.
-	setErrResults := make(map[*work]error)
+	workErrors := make(map[*work]error)
 
 	// relationChanged forces a peersFunc run; electionChanged forces a
 	// route re-election. put/del/setName/rebuildPeerMaps are treated as
@@ -516,6 +545,32 @@ func (s *NodeStore) applyBatch(batch []work) {
 	for i := range batch {
 		w := &batch[i]
 		switch w.op {
+		case create:
+			n := w.node
+			err := s.createError
+			if err == nil && n.GivenNameExplicit {
+				if dnsname.ValidLabel(n.GivenName) != nil {
+					err = ErrGivenNameInvalid
+				} else if resolveGivenName(nodes, 0, n.GivenName) != n.GivenName {
+					err = ErrGivenNameTaken
+				}
+			} else if err == nil {
+				n.GivenName = resolveGivenName(nodes, 0, n.GivenName)
+			}
+			if err == nil {
+				err = w.save(&n)
+			}
+			if errors.Is(err, ErrNodeCreateUncertain) {
+				s.createError = err
+			}
+			workErrors[w] = err
+			if err == nil {
+				w.nodeID = n.ID
+				nodes[n.ID] = n
+				relationChanged = true
+				electionChanged = true
+			}
+			nodeResultRequests[w.nodeID] = append(nodeResultRequests[w.nodeID], w)
 		case put:
 			n := w.node
 			n.GivenName = resolveGivenName(nodes, n.ID, n.GivenName)
@@ -564,14 +619,14 @@ func (s *NodeStore) applyBatch(batch []work) {
 		case setName:
 			n, exists := nodes[w.nodeID]
 			if !exists {
-				setErrResults[w] = ErrNodeNotFound
+				workErrors[w] = ErrNodeNotFound
 				nodeResultRequests[w.nodeID] = append(nodeResultRequests[w.nodeID], w)
 
 				continue
 			}
 
 			if dnsname.ValidLabel(w.name) != nil {
-				setErrResults[w] = ErrGivenNameInvalid
+				workErrors[w] = ErrGivenNameInvalid
 				nodeResultRequests[w.nodeID] = append(nodeResultRequests[w.nodeID], w)
 
 				continue
@@ -580,20 +635,21 @@ func (s *NodeStore) applyBatch(batch []work) {
 			taken := false
 
 			for id, other := range nodes {
-				if id != w.nodeID && other.GivenName == w.name {
+				if id != w.nodeID && strings.EqualFold(other.GivenName, w.name) {
 					taken = true
 					break
 				}
 			}
 
 			if taken {
-				setErrResults[w] = ErrGivenNameTaken
+				workErrors[w] = ErrGivenNameTaken
 				nodeResultRequests[w.nodeID] = append(nodeResultRequests[w.nodeID], w)
 
 				continue
 			}
 
 			n.GivenName = w.name
+			n.GivenNameExplicit = true
 			nodes[w.nodeID] = n
 			nodeResultRequests[w.nodeID] = append(nodeResultRequests[w.nodeID], w)
 			relationChanged = true
@@ -633,7 +689,7 @@ func (s *NodeStore) applyBatch(batch []work) {
 				close(w.nodeResult)
 
 				if w.errResult != nil {
-					w.errResult <- setErrResults[w]
+					w.errResult <- workErrors[w]
 
 					close(w.errResult)
 				}
@@ -646,7 +702,7 @@ func (s *NodeStore) applyBatch(batch []work) {
 				close(w.nodeResult)
 
 				if w.errResult != nil {
-					w.errResult <- setErrResults[w]
+					w.errResult <- workErrors[w]
 
 					close(w.errResult)
 				}
@@ -688,12 +744,12 @@ func resolveGivenName(nodes map[types.NodeID]types.Node, self types.NodeID, base
 			continue
 		}
 
-		taken[n.GivenName] = struct{}{}
+		taken[strings.ToLower(n.GivenName)] = struct{}{}
 	}
 
 	candidate := base
 	for i := 1; ; i++ {
-		if _, busy := taken[candidate]; !busy {
+		if _, busy := taken[strings.ToLower(candidate)]; !busy {
 			return candidate
 		}
 

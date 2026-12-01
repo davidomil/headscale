@@ -248,6 +248,28 @@ type PendingRegistrationConfirmation struct {
 	CSRF       string
 }
 
+// Equal compares the authorized owner, CSRF token and expiry by value.
+func (p PendingRegistrationConfirmation) Equal(other PendingRegistrationConfirmation) bool {
+	if p.UserID != other.UserID || p.CSRF != other.CSRF {
+		return false
+	}
+	if p.NodeExpiry == nil || other.NodeExpiry == nil {
+		return p.NodeExpiry == nil && other.NodeExpiry == nil
+	}
+	return p.NodeExpiry.Equal(*other.NodeExpiry)
+}
+
+func (p *PendingRegistrationConfirmation) clone() *PendingRegistrationConfirmation {
+	if p == nil {
+		return nil
+	}
+	copy := *p
+	if p.NodeExpiry != nil {
+		copy.NodeExpiry = new(*p.NodeExpiry)
+	}
+	return &copy
+}
+
 // AuthRequest represents a pending authentication request from a user or a
 // node. It carries the minimum data needed to either complete a node
 // registration (regData or regDataJSON populated) or an SSH check-mode auth (sshBinding
@@ -280,7 +302,7 @@ type AuthRequest struct {
 	// but before the user has explicitly confirmed the registration on
 	// the interstitial. The /register/confirm POST handler reads it to
 	// finalise the registration without re-running the OIDC flow.
-	pendingConfirmation *PendingRegistrationConfirmation
+	pendingConfirmation atomic.Pointer[PendingRegistrationConfirmation]
 
 	finished chan AuthVerdict
 	closed   *atomic.Bool
@@ -409,14 +431,14 @@ func (rn *AuthRequest) IsFinished() bool {
 // the confirmation page; the /register/confirm POST handler reads the
 // stored UserID/NodeExpiry to finish the registration.
 func (rn *AuthRequest) SetPendingConfirmation(p *PendingRegistrationConfirmation) {
-	rn.pendingConfirmation = p
+	rn.pendingConfirmation.Store(p.clone())
 }
 
 // PendingConfirmation returns the pending OIDC-resolved registration
 // state captured by [AuthRequest.SetPendingConfirmation], or nil if no OIDC callback
 // has yet resolved an identity for this [AuthRequest].
 func (rn *AuthRequest) PendingConfirmation() *PendingRegistrationConfirmation {
-	return rn.pendingConfirmation
+	return rn.pendingConfirmation.Load().clone()
 }
 
 func (rn *AuthRequest) FinishAuth(verdict AuthVerdict) {

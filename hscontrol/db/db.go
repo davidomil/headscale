@@ -808,6 +808,13 @@ WHERE tags IS NOT NULL AND tags != '[]' AND tags != '' AND tags != 'null'
 				},
 				Rollback: func(db *gorm.DB) error { return nil },
 			},
+			{
+				ID: "202612010000-add-explicit-node-name",
+				Migrate: func(tx *gorm.DB) error {
+					return tx.Exec("ALTER TABLE nodes ADD COLUMN given_name_explicit boolean NOT NULL DEFAULT false").Error
+				},
+				Rollback: func(db *gorm.DB) error { return nil },
+			},
 		},
 	)
 
