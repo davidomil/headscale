@@ -106,6 +106,7 @@ var nodeUpdateColumns = []string{
 	"IPv6",
 	"Hostname",
 	"GivenName",
+	"GivenNameExplicit",
 	"UserID",
 	"RegisterMethod",
 	"Tags",
@@ -918,6 +919,12 @@ func (s *State) GetNodeByID(nodeID types.NodeID) (types.NodeView, bool) {
 // it isn't an invalid node (this is more of a node error or node is broken).
 func (s *State) GetNodeByNodeKey(nodeKey key.NodePublic) (types.NodeView, bool) {
 	return s.nodeStore.GetNodeByNodeKey(nodeKey)
+}
+
+// GetNodeForRegistration returns the existing node a user's browser login
+// would reauthenticate, including a tagged node that user may claim.
+func (s *State) GetNodeForRegistration(machineKey key.MachinePublic, userID types.UserID) (types.NodeView, bool) {
+	return loginNode(s.nodeStore.GetNodesByMachineKeyAllUsers(machineKey), userID)
 }
 
 // GetNodesByMachineKeyAllUsers returns every node sharing the machine key,
@@ -1892,6 +1899,7 @@ type newNodeParams struct {
 	NodeKey        key.NodePublic
 	DiscoKey       key.DiscoPublic
 	Hostname       string
+	GivenName      string
 	Hostinfo       *tailcfg.Hostinfo
 	Endpoints      []netip.AddrPort
 	Expiry         *time.Time
@@ -1920,6 +1928,7 @@ type authNodeUpdateParams struct {
 	RegisterMethod string
 	// Set true for tagged->user conversion. Affects RegisterMethod and expiry.
 	IsConvertFromTag bool
+	ConfirmName      bool
 }
 
 // applyAuthNodeUpdate applies common update logic for re-authenticating or converting
@@ -2014,6 +2023,9 @@ func (s *State) applyAuthNodeUpdate(params authNodeUpdateParams) (types.NodeView
 		}
 
 		node.Hostname = params.Hostname
+		if params.ConfirmName {
+			node.GivenNameExplicit = true
+		}
 		node.Hostinfo = hostinfo
 
 		// Preserve the node's live endpoints when the register request carried
@@ -2149,16 +2161,18 @@ func (s *State) createAndSaveNewNode(params newNodeParams) (types.NodeView, erro
 
 	// Prepare the node for registration
 	nodeToRegister := types.Node{
-		Hostname:       params.Hostname,
-		MachineKey:     params.MachineKey,
-		NodeKey:        params.NodeKey,
-		DiscoKey:       params.DiscoKey,
-		Hostinfo:       params.Hostinfo,
-		Endpoints:      params.Endpoints,
-		LastSeen:       new(time.Now()),
-		IsOnline:       new(false), // Explicitly offline until [State.Connect] is called
-		RegisterMethod: params.RegisterMethod,
-		Expiry:         params.Expiry,
+		Hostname:          params.Hostname,
+		GivenName:         params.GivenName,
+		GivenNameExplicit: params.GivenName != "",
+		MachineKey:        params.MachineKey,
+		NodeKey:           params.NodeKey,
+		DiscoKey:          params.DiscoKey,
+		Hostinfo:          params.Hostinfo,
+		Endpoints:         params.Endpoints,
+		LastSeen:          new(time.Now()),
+		IsOnline:          new(false), // Explicitly offline until [State.Connect] is called
+		RegisterMethod:    params.RegisterMethod,
+		Expiry:            params.Expiry,
 	}
 
 	// Assign ownership based on PreAuthKey
@@ -2240,48 +2254,59 @@ func (s *State) createAndSaveNewNode(params newNodeParams) (types.NodeView, erro
 		return types.NodeView{}, err
 	}
 
-	// Allocate new IPs
-	ipv4, ipv6, err := s.ipAlloc.Next()
-	if err != nil {
-		return types.NodeView{}, fmt.Errorf("allocating IPs: %w", err)
-	}
-
-	nodeToRegister.IPv4 = ipv4
-	nodeToRegister.IPv6 = ipv6
-
-	if err := s.protectedNodes.validateNode(nodeToRegister.View()); err != nil {
-		return types.NodeView{}, err
-	}
-
-	// Seed GivenName from the sanitised raw hostname. [NodeStore.PutNode]
-	// bumps on collision and falls back to "node" if the sanitised
-	// result is empty (pure non-ASCII / punctuation input).
 	if nodeToRegister.GivenName == "" {
 		nodeToRegister.GivenName = dnsname.SanitizeHostname(nodeToRegister.Hostname)
 	}
 
-	// New node - database first to get ID, then [NodeStore]
-	savedNode, err := hsdb.Write(s.db.DB, func(tx *gorm.DB) (*types.Node, error) {
-		err := tx.Save(&nodeToRegister).Error
+	// The writer resolves the final name before either automatic or explicit
+	// registrations reach the database. No committed, unpublished node can
+	// race a concurrent name claim.
+	return s.nodeStore.CreateNode(nodeToRegister, func(node *types.Node) (retErr error) {
+		ipv4, ipv6, err := s.ipAlloc.Next()
 		if err != nil {
-			return nil, fmt.Errorf("saving node: %w", err)
+			return fmt.Errorf("allocating IPs: %w", err)
 		}
-
+		node.IPv4, node.IPv6 = ipv4, ipv6
+		releaseIPs := true
+		defer func() {
+			if releaseIPs {
+				s.ipAlloc.FreeIPs(node.IPs())
+			}
+		}()
+		if err := s.protectedNodes.validateNode(node.View()); err != nil {
+			return err
+		}
+		tx := s.db.DB.Begin()
+		if tx.Error != nil {
+			return tx.Error
+		}
+		releaseIPs = false
+		commitAttempted := false
+		defer func() {
+			rollbackErr := tx.Rollback().Error
+			if commitAttempted {
+				return
+			}
+			if rollbackErr != nil {
+				retErr = errors.Join(ErrNodeCreateUncertain, retErr, rollbackErr)
+				return
+			}
+			releaseIPs = true
+		}()
+		if err := tx.Save(node).Error; err != nil {
+			return fmt.Errorf("saving node: %w", err)
+		}
 		if params.PreAuthKey != nil && !params.PreAuthKey.Reusable {
-			err := hsdb.UsePreAuthKey(tx, params.PreAuthKey)
-			if err != nil {
-				return nil, fmt.Errorf("using pre auth key: %w", err)
+			if err := hsdb.UsePreAuthKey(tx, params.PreAuthKey); err != nil {
+				return fmt.Errorf("using pre auth key: %w", err)
 			}
 		}
-
-		return &nodeToRegister, nil
+		commitAttempted = true
+		if err := tx.Commit().Error; err != nil {
+			return errors.Join(ErrNodeCreateUncertain, err)
+		}
+		return nil
 	})
-	if err != nil {
-		return types.NodeView{}, err
-	}
-
-	// Add to [NodeStore] after database creates the ID
-	return s.nodeStore.PutNode(*savedNode), nil
 }
 
 // validateRequestTags validates that the requested tags are permitted for the node.
@@ -2441,12 +2466,40 @@ func (s *State) processReauthTags(
 	return nil
 }
 
+// ConfirmNodeRegistration accepts only the exact pending OIDC confirmation
+// the browser authorized. Name and session checks run again under the machine
+// registration lock before any node is changed or any client is released.
+func (s *State) ConfirmNodeRegistration(authID types.AuthID, request *types.AuthRequest,
+	pending types.PendingRegistrationConfirmation, givenName string,
+) (types.NodeView, change.Change, error) {
+	if err := types.ValidateGivenName(givenName, s.cfg.BaseDomain); err != nil {
+		return types.NodeView{}, change.Change{}, fmt.Errorf("%w: %v", ErrGivenNameInvalid, err)
+	}
+	return s.handleNodeFromAuthPath(authID, types.UserID(pending.UserID), pending.NodeExpiry,
+		util.RegisterMethodOIDC, &registrationConfirmation{request, pending, givenName})
+}
+
+type registrationConfirmation struct {
+	request   *types.AuthRequest
+	pending   types.PendingRegistrationConfirmation
+	givenName string
+}
+
+var ErrRegistrationConfirmation = errors.New("registration confirmation no longer matches")
+var ErrRegistrationNameChanged = errors.New("existing device network name must be kept; use the administrator rename command to change it")
+
 // HandleNodeFromAuthPath handles node registration through authentication flow (like OIDC).
 func (s *State) HandleNodeFromAuthPath(
 	authID types.AuthID,
 	userID types.UserID,
 	expiry *time.Time,
 	registrationMethod string,
+) (types.NodeView, change.Change, error) {
+	return s.handleNodeFromAuthPath(authID, userID, expiry, registrationMethod, nil)
+}
+
+func (s *State) handleNodeFromAuthPath(authID types.AuthID, userID types.UserID,
+	expiry *time.Time, registrationMethod string, confirmation *registrationConfirmation,
 ) (types.NodeView, change.Change, error) {
 	// An OIDC token's expiry arrives here without passing handleRegister.
 	if expiry != nil {
@@ -2470,6 +2523,9 @@ func (s *State) HandleNodeFromAuthPath(
 		return types.NodeView{}, change.Change{}, fmt.Errorf("finding user: %w", err)
 	}
 
+	if !regEntry.IsRegistration() || regEntry.IsFinished() {
+		return types.NodeView{}, change.Change{}, hsdb.ErrNodeNotFoundRegistrationCache
+	}
 	regData := regEntry.RegistrationData()
 
 	// Hostname was already validated/normalised at producer time. Build
@@ -2491,10 +2547,27 @@ func (s *State) HandleNodeFromAuthPath(
 	// resolve to a single node rather than racing the find-then-create section.
 	defer s.lockRegistration(machineKey)()
 
+	current, cached := s.GetAuthCacheEntry(authID)
+	if !cached || current != regEntry || !current.IsRegistration() || current.IsFinished() {
+		return types.NodeView{}, change.Change{}, hsdb.ErrNodeNotFoundRegistrationCache
+	}
+	givenName := ""
+	if confirmation != nil {
+		pending := current.PendingConfirmation()
+		if current != confirmation.request || pending == nil || !pending.Equal(confirmation.pending) ||
+			pending.UserID != uint(userID) || pending.CSRF == "" {
+			return types.NodeView{}, change.Change{}, ErrRegistrationConfirmation
+		}
+		givenName = confirmation.givenName
+	}
+
 	all := s.nodeStore.GetNodesByMachineKeyAllUsers(machineKey)
 
 	// Named conditions - describe WHAT we found, not HOW we check it.
 	existingNode, nodeExists := loginNode(all, types.UserID(user.ID))
+	if confirmation != nil && nodeExists && givenName != existingNode.GivenName() {
+		return types.NodeView{}, change.Change{}, ErrRegistrationNameChanged
+	}
 
 	var existingNodeOtherUser types.NodeView
 
@@ -2518,6 +2591,7 @@ func (s *State) HandleNodeFromAuthPath(
 	// Common params for update operations
 	updateParams := authNodeUpdateParams{
 		RegData:        regData,
+		ConfirmName:    confirmation != nil,
 		Hostname:       hostname,
 		User:           user,
 		Expiry:         expiry,
@@ -2559,7 +2633,7 @@ func (s *State) HandleNodeFromAuthPath(
 			Msg("Creating new node for different user (same machine key exists for another user)")
 
 		finalNode, err = s.createNewNodeFromAuth(
-			logger, user, regData, hostname, hostinfo,
+			logger, user, regData, hostname, givenName, hostinfo,
 			expiry, registrationMethod, existingNodeOtherUser,
 		)
 		if err != nil {
@@ -2567,7 +2641,7 @@ func (s *State) HandleNodeFromAuthPath(
 		}
 	} else {
 		finalNode, err = s.createNewNodeFromAuth(
-			logger, user, regData, hostname, hostinfo,
+			logger, user, regData, hostname, givenName, hostinfo,
 			expiry, registrationMethod, types.NodeView{},
 		)
 		if err != nil {
@@ -2608,6 +2682,7 @@ func (s *State) createNewNodeFromAuth(
 	user *types.User,
 	regData *types.RegistrationData,
 	hostname string,
+	givenName string,
 	validHostinfo *tailcfg.Hostinfo,
 	expiry *time.Time,
 	registrationMethod string,
@@ -2623,6 +2698,7 @@ func (s *State) createNewNodeFromAuth(
 		NodeKey:                regData.NodeKey,
 		DiscoKey:               regData.DiscoKey,
 		Hostname:               hostname,
+		GivenName:              givenName,
 		Hostinfo:               validHostinfo,
 		Endpoints:              regData.Endpoints,
 		Expiry:                 cmp.Or(expiry, regData.Expiry),
@@ -3503,7 +3579,7 @@ func (s *State) UpdateNodeFromMapRequest(id types.NodeID, req tailcfg.MapRequest
 			// when the current GivenName is still what
 			// SanitizeHostname of the old Hostname would produce
 			// (possibly with a "-N" collision bump).
-			autoDerived := isAutoDerivedGivenName(currentNode.GivenName, currentNode.Hostname)
+			autoDerived := !currentNode.GivenNameExplicit && isAutoDerivedGivenName(currentNode.GivenName, currentNode.Hostname)
 
 			currentNode.Hostname = newHostinfo.Hostname
 			if autoDerived {

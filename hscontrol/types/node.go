@@ -146,6 +146,10 @@ type Node struct {
 	// parts of headscale.
 	GivenName string `gorm:"type:varchar(63);unique_index"`
 
+	// GivenNameExplicit keeps a confirmed or administrator-selected name
+	// independent of later client hostname reports.
+	GivenNameExplicit bool `gorm:"type:boolean;not null;default:false"`
+
 	// UserID identifies the owning user for user-owned nodes.
 	// Nil for tagged nodes, which are owned by their tags.
 	UserID *uint

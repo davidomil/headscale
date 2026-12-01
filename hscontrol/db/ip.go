@@ -43,9 +43,8 @@ type IPAllocator struct {
 
 	// Set of all IPs handed out.
 	// This might not be in sync with the database,
-	// but it is more conservative. If saves to the
-	// database fails, the IP will be allocated here
-	// until the next restart of Headscale.
+	// but it is more conservative. Callers must release reservations
+	// with FreeIPs if their database transaction fails.
 	usedIPs netipx.IPSetBuilder
 }
 
@@ -146,6 +145,7 @@ func (i *IPAllocator) Next() (*netip.Addr, *netip.Addr, error) {
 		ret4 *netip.Addr
 		ret6 *netip.Addr
 	)
+	previous4 := i.prev4
 
 	if i.prefix4 != nil {
 		ret4, err = i.next(i.prev4, i.prefix4)
@@ -159,6 +159,10 @@ func (i *IPAllocator) Next() (*netip.Addr, *netip.Addr, error) {
 	if i.prefix6 != nil {
 		ret6, err = i.next(i.prev6, i.prefix6)
 		if err != nil {
+			if ret4 != nil {
+				i.usedIPs.Remove(*ret4)
+				i.prev4 = previous4
+			}
 			return nil, nil, fmt.Errorf("allocating IPv6 address: %w", err)
 		}
 
@@ -409,5 +413,16 @@ func (i *IPAllocator) FreeIPs(ips []netip.Addr) {
 
 	for _, ip := range ips {
 		i.usedIPs.Remove(ip)
+		if i.strategy != types.IPAllocationStrategySequential {
+			continue
+		}
+		// Sequential allocation does not wrap. Revisit released addresses
+		// so a failed database create does not consume pool capacity.
+		if ip.Is4() && i.prefix4 != nil && i.prefix4.Contains(ip) && ip.Compare(i.prev4) <= 0 {
+			i.prev4 = ip.Prev()
+		}
+		if ip.Is6() && i.prefix6 != nil && i.prefix6.Contains(ip) && ip.Compare(i.prev6) <= 0 {
+			i.prev6 = ip.Prev()
+		}
 	}
 }

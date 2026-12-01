@@ -4,6 +4,7 @@ import (
 	"github.com/chasefleming/elem-go"
 	"github.com/chasefleming/elem-go/attrs"
 	"github.com/chasefleming/elem-go/styles"
+	"html"
 )
 
 // RegisterConfirmInfo carries the human-readable information shown on
@@ -41,6 +42,10 @@ type RegisterConfirmInfo struct {
 	// MachineKey is the short fingerprint of the registering machine
 	// key. The full key is intentionally not shown.
 	MachineKey string
+
+	GivenName    string
+	ExistingNode bool
+	NameError    string
 }
 
 // RegisterConfirm renders an interstitial page that asks the
@@ -59,6 +64,16 @@ func RegisterConfirm(info RegisterConfirmInfo) *elem.Element {
 		},
 	)
 
+	nameProps := attrs.Props{
+		attrs.Type: "text", attrs.Name: "given_name", attrs.ID: "given_name",
+		attrs.Value: html.EscapeString(info.GivenName), attrs.Required: "true", "maxlength": "63",
+		"autocomplete": "off", "autocapitalize": "none", "spellcheck": "false",
+	}
+	nameHelp := "Choose a name for this device. Use a single DNS label (1–63 letters, digits or hyphens)."
+	if info.ExistingNode {
+		nameProps[attrs.Readonly] = "true"
+		nameHelp = "This device keeps its existing network name. An administrator can rename it separately."
+	}
 	form := elem.Form(
 		attrs.Props{
 			attrs.Method: "POST",
@@ -69,6 +84,10 @@ func RegisterConfirm(info RegisterConfirmInfo) *elem.Element {
 			attrs.Name:  info.CSRFTokenName,
 			attrs.Value: info.CSRFToken,
 		}),
+		elem.Label(attrs.Props{"for": "given_name"}, elem.Text("Network name")),
+		elem.Input(nameProps),
+		P(elem.Text(nameHelp)),
+		P(elem.Text(info.NameError)),
 		elem.Button(
 			attrs.Props{attrs.Type: "submit"},
 			elem.Text("Confirm registration"),

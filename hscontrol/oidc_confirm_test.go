@@ -16,7 +16,7 @@ import (
 func newConfirmRequest(t *testing.T, authID types.AuthID, formCSRF, cookieCSRF string) *http.Request {
 	t.Helper()
 
-	form := strings.NewReader(registerConfirmCSRFCookie + "=" + formCSRF)
+	form := strings.NewReader(registerConfirmCSRFCookie + "=" + formCSRF + "&given_name=phish-target")
 	req := httptest.NewRequestWithContext(
 		context.Background(),
 		http.MethodPost,
